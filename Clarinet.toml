@@ -1,0 +1,23 @@
+[project]
+name = 'Case-Filing-Timestamp-Contract'
+description = ''
+authors = []
+telemetry = true
+cache_dir = '.\.cache'
+requirements = []
+[contracts.Case-Filing-Timestamp-Contract]
+path = 'contracts/Case-Filing-Timestamp-Contract.clar'
+clarity_version = 3
+epoch = 3.1
+[repl.analysis]
+passes = ['check_checker']
+
+[repl.analysis.check_checker]
+strict = false
+trusted_sender = false
+trusted_caller = false
+callee_filter = false
+
+[repl.remote_data]
+enabled = false
+api_url = 'https://api.hiro.so'
