@@ -10,6 +10,17 @@
 (define-constant ERR_EVENT_NOT_FOUND (err u108))
 (define-constant ERR_INVALID_EVENT_TIME (err u109))
 (define-constant ERR_EVENT_ALREADY_EXISTS (err u110))
+(define-constant ERR_APPEAL_NOT_FOUND (err u111))
+(define-constant ERR_INVALID_APPEAL_STATUS (err u112))
+(define-constant ERR_CASE_NOT_CLOSED (err u113))
+(define-constant ERR_APPEAL_DEADLINE_PASSED (err u114))
+(define-constant ERR_INVALID_APPEAL_GROUND (err u115))
+(define-constant ERR_APPEAL_ALREADY_REVIEWED (err u116))
+(define-constant ERR_UNAUTHORIZED_APPELLANT (err u117))
+
+;; Appeal Management Constants
+(define-constant APPEAL_DEADLINE_BLOCKS u90)
+(define-constant MAX_APPEALS_PER_PAGE u50)
 
 (define-data-var contract-admin principal CONTRACT_OWNER)
 (define-data-var case-counter uint u0)
@@ -111,6 +122,97 @@
     attendees: (list 5 principal),
     completed: bool,
   }
+)
+
+;; Appeal Management Data Structures
+(define-data-var appeal-counter uint u0)
+
+(define-map appeals
+  {
+    case-id: uint,
+    appeal-id: uint,
+  }
+  {
+    case-id: uint,
+    appeal-id: uint,
+    appellant: principal,
+    appeal-ground: (string-ascii 30),
+    description: (string-ascii 500),
+    filed-timestamp: uint,
+    filed-block: uint,
+    status: (string-ascii 20),
+    case-number: (string-ascii 50),
+    original-case-status: (string-ascii 20),
+  }
+)
+
+(define-map appeal-reviews
+  {
+    case-id: uint,
+    appeal-id: uint,
+  }
+  {
+    reviewed-by: principal,
+    reviewed-at: uint,
+    decision: (string-ascii 20),
+    decision-details: (string-ascii 500),
+    review-block: uint,
+  }
+)
+
+(define-map appeal-grounds
+  { ground: (string-ascii 30) }
+  { enabled: bool }
+)
+
+(define-map case-appeal-count
+  { case-id: uint }
+  { count: uint }
+)
+
+(define-map case-appeal-ids
+  {
+    case-id: uint,
+    index: uint,
+  }
+  { appeal-id: uint }
+)
+
+(define-map appellant-appeal-count
+  { appellant: principal }
+  { count: uint }
+)
+
+(define-map appellant-appeal-keys
+  {
+    appellant: principal,
+    index: uint,
+  }
+  {
+    case-id: uint,
+    appeal-id: uint,
+  }
+)
+
+(define-map status-appeal-count
+  { status: (string-ascii 20) }
+  { count: uint }
+)
+
+(define-map status-appeal-keys
+  {
+    status: (string-ascii 20),
+    index: uint,
+  }
+  {
+    case-id: uint,
+    appeal-id: uint,
+  }
+)
+
+(define-map ground-count
+  { ground: (string-ascii 30) }
+  { count: uint }
 )
 
 (define-read-only (get-case (case-id uint))
@@ -1204,5 +1306,437 @@
       data
     )
     data
+  )
+)
+
+;; Appeal Management Private Helpers
+(define-private (is-closed-or-dismissed (status (string-ascii 20)))
+  (or
+    (is-eq status "closed")
+    (is-eq status "dismissed")
+  )
+)
+
+(define-private (get-case-closure-block (case-id uint))
+  (match (map-get? cases { case-id: case-id })
+    case-data (if (is-closed-or-dismissed (get status case-data))
+      (some (get last-updated case-data))
+      none
+    )
+    none
+  )
+)
+
+(define-private (is-appeal-eligible-internal (case-id uint))
+  (match (get-case-closure-block case-id)
+    closure-block (let ((current-block (+ u1000000 (var-get case-counter))))
+      (and
+        (<= (- current-block closure-block) APPEAL_DEADLINE_BLOCKS)
+        (> current-block closure-block)
+      )
+    )
+    false
+  )
+)
+
+(define-private (next-case-appeal-id (case-id uint))
+  (let (
+      (current-count (default-to u0
+        (get count (map-get? case-appeal-count { case-id: case-id }))
+      ))
+      (next-id (+ current-count u1))
+    )
+    (map-set case-appeal-count { case-id: case-id } { count: next-id })
+    next-id
+  )
+)
+
+(define-private (index-appeal-by-case
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (let ((count (default-to u0 (get count (map-get? case-appeal-count { case-id: case-id })))))
+    (map-set case-appeal-ids {
+      case-id: case-id,
+      index: (- count u1),
+    } { appeal-id: appeal-id }
+    )
+  )
+)
+
+(define-private (index-appeal-by-appellant
+    (appellant principal)
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (let ((count (default-to u0
+      (get count (map-get? appellant-appeal-count { appellant: appellant }))
+    )))
+    (map-set appellant-appeal-keys {
+      appellant: appellant,
+      index: count,
+    } {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    })
+    (map-set appellant-appeal-count { appellant: appellant } { count: (+ count u1) })
+  )
+)
+
+(define-private (index-appeal-by-status
+    (status (string-ascii 20))
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (let ((count (default-to u0 (get count (map-get? status-appeal-count { status: status })))))
+    (map-set status-appeal-keys {
+      status: status,
+      index: count,
+    } {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    })
+    (map-set status-appeal-count { status: status } { count: (+ count u1) })
+  )
+)
+
+(define-private (increment-ground-count (ground (string-ascii 30)))
+  (let ((count (default-to u0 (get count (map-get? ground-count { ground: ground })))))
+    (map-set ground-count { ground: ground } { count: (+ count u1) })
+  )
+)
+
+(define-private (is-valid-ground (ground (string-ascii 30)))
+  (default-to false (get enabled (map-get? appeal-grounds { ground: ground })))
+)
+
+(define-private (is-case-participant-appeal
+    (case-id uint)
+    (user principal)
+  )
+  (or
+    (is-case-owner case-id user)
+    (match (map-get? cases { case-id: case-id })
+      case-data (match (get defendant case-data)
+        defendant-prin (is-eq user defendant-prin)
+        false
+      )
+      false
+    )
+  )
+)
+
+(define-private (is-valid-appeal-status-transition
+    (old-status (string-ascii 20))
+    (new-status (string-ascii 20))
+  )
+  (or
+    (and (is-eq old-status "filed") (is-eq new-status "under-review"))
+    (and (is-eq old-status "under-review") (or (is-eq new-status "granted") (is-eq new-status "rejected")))
+    (and (or (is-eq old-status "filed") (is-eq old-status "under-review")) (is-eq new-status "withdrawn"))
+  )
+)
+
+;; Appeal Management Public Functions
+(define-public (bootstrap-appeal-grounds)
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+    (map-set appeal-grounds { ground: "legal-error" } { enabled: true })
+    (map-set appeal-grounds { ground: "new-evidence" } { enabled: true })
+    (map-set appeal-grounds { ground: "procedural-violation" } { enabled: true })
+    (map-set appeal-grounds { ground: "abuse-discretion" } { enabled: true })
+    (ok true)
+  )
+)
+
+(define-public (initiate-appeal
+    (case-id uint)
+    (appeal-ground (string-ascii 30))
+    (case-number (string-ascii 50))
+    (description (string-ascii 500))
+  )
+  (let (
+      (case-data (unwrap! (map-get? cases { case-id: case-id }) ERR_CASE_NOT_FOUND))
+      (current-timestamp (+ u1000000 case-id))
+      (appeal-id (next-case-appeal-id case-id))
+    )
+    (asserts! (is-case-participant-appeal case-id tx-sender)
+      ERR_UNAUTHORIZED_APPELLANT
+    )
+    (asserts! (is-valid-ground appeal-ground) ERR_INVALID_APPEAL_GROUND)
+    (asserts! (is-closed-or-dismissed (get status case-data)) ERR_CASE_NOT_CLOSED)
+    (asserts! (is-appeal-eligible-internal case-id) ERR_APPEAL_DEADLINE_PASSED)
+
+    (map-set appeals {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    } {
+      case-id: case-id,
+      appeal-id: appeal-id,
+      appellant: tx-sender,
+      appeal-ground: appeal-ground,
+      description: description,
+      filed-timestamp: current-timestamp,
+      filed-block: current-timestamp,
+      status: "filed",
+      case-number: case-number,
+      original-case-status: (get status case-data),
+    })
+
+    (index-appeal-by-case case-id appeal-id)
+    (index-appeal-by-appellant tx-sender case-id appeal-id)
+    (index-appeal-by-status "filed" case-id appeal-id)
+    (increment-ground-count appeal-ground)
+    (var-set appeal-counter (+ (var-get appeal-counter) u1))
+
+    (print {
+      event: "appeal-filed",
+      case-id: case-id,
+      appeal-id: appeal-id,
+      appellant: tx-sender,
+      ground: appeal-ground,
+    })
+
+    (ok {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    })
+  )
+)
+
+(define-public (update-appeal-status
+    (case-id uint)
+    (appeal-id uint)
+    (new-status (string-ascii 20))
+  )
+  (let (
+      (appeal-data (unwrap!
+        (map-get? appeals {
+          case-id: case-id,
+          appeal-id: appeal-id,
+        })
+        ERR_APPEAL_NOT_FOUND
+      ))
+      (old-status (get status appeal-data))
+    )
+    (asserts!
+      (or
+        (is-eq tx-sender (var-get contract-admin))
+        (is-authorized-judge tx-sender)
+      )
+      ERR_UNAUTHORIZED
+    )
+    (asserts! (is-valid-appeal-status-transition old-status new-status)
+      ERR_INVALID_APPEAL_STATUS
+    )
+
+    (map-set appeals {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    }
+      (merge appeal-data { status: new-status })
+    )
+
+    (index-appeal-by-status new-status case-id appeal-id)
+
+    (print {
+      event: "appeal-status-updated",
+      case-id: case-id,
+      appeal-id: appeal-id,
+      from-status: old-status,
+      to-status: new-status,
+      by: tx-sender,
+    })
+
+    (ok true)
+  )
+)
+
+(define-public (withdraw-appeal
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (let (
+      (appeal-data (unwrap!
+        (map-get? appeals {
+          case-id: case-id,
+          appeal-id: appeal-id,
+        })
+        ERR_APPEAL_NOT_FOUND
+      ))
+      (current-status (get status appeal-data))
+    )
+    (asserts! (is-eq tx-sender (get appellant appeal-data))
+      ERR_UNAUTHORIZED_APPELLANT
+    )
+    (asserts!
+      (or
+        (is-eq current-status "filed")
+        (is-eq current-status "under-review")
+      )
+      ERR_INVALID_APPEAL_STATUS
+    )
+
+    (map-set appeals {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    }
+      (merge appeal-data { status: "withdrawn" })
+    )
+
+    (index-appeal-by-status "withdrawn" case-id appeal-id)
+
+    (print {
+      event: "appeal-withdrawn",
+      case-id: case-id,
+      appeal-id: appeal-id,
+      by: tx-sender,
+    })
+
+    (ok true)
+  )
+)
+
+(define-public (review-appeal
+    (case-id uint)
+    (appeal-id uint)
+    (decision (string-ascii 20))
+    (decision-details (string-ascii 500))
+  )
+  (let (
+      (appeal-data (unwrap!
+        (map-get? appeals {
+          case-id: case-id,
+          appeal-id: appeal-id,
+        })
+        ERR_APPEAL_NOT_FOUND
+      ))
+      (current-status (get status appeal-data))
+      (current-timestamp (+ u1000000 case-id))
+    )
+    (asserts! (is-authorized-judge tx-sender) ERR_UNAUTHORIZED)
+    (asserts!
+      (or
+        (is-eq current-status "filed")
+        (is-eq current-status "under-review")
+      )
+      ERR_INVALID_APPEAL_STATUS
+    )
+    (asserts!
+      (is-none (map-get? appeal-reviews {
+        case-id: case-id,
+        appeal-id: appeal-id,
+      }))
+      ERR_APPEAL_ALREADY_REVIEWED
+    )
+    (asserts!
+      (or
+        (is-eq decision "granted")
+        (is-eq decision "rejected")
+      )
+      ERR_INVALID_APPEAL_STATUS
+    )
+
+    (map-set appeal-reviews {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    } {
+      reviewed-by: tx-sender,
+      reviewed-at: current-timestamp,
+      decision: decision,
+      decision-details: decision-details,
+      review-block: current-timestamp,
+    })
+
+    (map-set appeals {
+      case-id: case-id,
+      appeal-id: appeal-id,
+    }
+      (merge appeal-data { status: decision })
+    )
+
+    (index-appeal-by-status decision case-id appeal-id)
+
+    (print {
+      event: "appeal-reviewed",
+      case-id: case-id,
+      appeal-id: appeal-id,
+      decision: decision,
+      reviewed-by: tx-sender,
+    })
+
+    (ok true)
+  )
+)
+
+;; Appeal Management Read-Only Functions
+(define-read-only (get-appeal
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (map-get? appeals {
+    case-id: case-id,
+    appeal-id: appeal-id,
+  })
+)
+
+(define-read-only (get-appeal-status
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (match (map-get? appeals {
+    case-id: case-id,
+    appeal-id: appeal-id,
+  })
+    appeal-data (some (get status appeal-data))
+    none
+  )
+)
+
+(define-read-only (get-appeal-review
+    (case-id uint)
+    (appeal-id uint)
+  )
+  (map-get? appeal-reviews {
+    case-id: case-id,
+    appeal-id: appeal-id,
+  })
+)
+
+(define-read-only (is-appeal-eligible (case-id uint))
+  (if (is-appeal-eligible-internal case-id)
+    (ok true)
+    (err ERR_APPEAL_DEADLINE_PASSED)
+  )
+)
+
+(define-read-only (get-total-appeals)
+  (var-get appeal-counter)
+)
+
+(define-read-only (get-case-appeal-count (case-id uint))
+  (default-to u0 (get count (map-get? case-appeal-count { case-id: case-id })))
+)
+
+(define-read-only (count-appeals-by-ground)
+  {
+    legal-error: (default-to u0 (get count (map-get? ground-count { ground: "legal-error" }))),
+    new-evidence: (default-to u0 (get count (map-get? ground-count { ground: "new-evidence" }))),
+    procedural-violation: (default-to u0
+      (get count (map-get? ground-count { ground: "procedural-violation" }))
+    ),
+    abuse-discretion: (default-to u0
+      (get count (map-get? ground-count { ground: "abuse-discretion" }))
+    ),
+  }
+)
+
+(define-read-only (get-status-appeal-count (status (string-ascii 20)))
+  (default-to u0 (get count (map-get? status-appeal-count { status: status })))
+)
+
+(define-read-only (get-appellant-appeal-count (appellant principal))
+  (default-to u0
+    (get count (map-get? appellant-appeal-count { appellant: appellant }))
   )
 )
