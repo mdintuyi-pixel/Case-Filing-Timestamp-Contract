@@ -1740,3 +1740,91 @@
     (get count (map-get? appellant-appeal-count { appellant: appellant }))
   )
 )
+
+(define-constant POE_CONTRACT_VERSION "1.0.0")
+
+(define-data-var poe-proof-counter uint u0)
+
+(define-map poe-proof-store
+  { hash: (buff 32) }
+  {
+    sender: principal,
+    sequence: uint,
+    ref: (optional (string-utf8 128)),
+  }
+)
+
+(define-map poe-sender-index
+  {
+    sender: principal,
+    index: uint,
+  }
+  { hash: (buff 32) }
+)
+
+(define-map poe-next-index
+  { sender: principal }
+  { next: uint }
+)
+
+(define-read-only (poe-version)
+  POE_CONTRACT_VERSION
+)
+
+(define-read-only (poe-has-proof (hash (buff 32)))
+  (is-some (map-get? poe-proof-store { hash: hash }))
+)
+
+(define-read-only (poe-get-proof (hash (buff 32)))
+  (map-get? poe-proof-store { hash: hash })
+)
+
+(define-read-only (poe-get-sender-proof-count (sender principal))
+  (get next
+    (default-to { next: u0 } (map-get? poe-next-index { sender: sender }))
+  )
+)
+
+(define-read-only (poe-get-proof-by-sender-and-index
+    (sender principal)
+    (index uint)
+  )
+  (match (map-get? poe-sender-index {
+    sender: sender,
+    index: index,
+  })
+    entry (map-get? poe-proof-store { hash: (get hash entry) })
+    none
+  )
+)
+
+(define-public (poe-register-proof
+    (hash (buff 32))
+    (ref (optional (string-utf8 128)))
+  )
+  (if (is-some (map-get? poe-proof-store { hash: hash }))
+    (ok false)
+    (let (
+        (sender tx-sender)
+        (current-index (default-to { next: u0 } (map-get? poe-next-index { sender: sender })))
+        (next-sequence (+ (var-get poe-proof-counter) u1))
+        (count (get next current-index))
+      )
+      (begin
+        (map-set poe-proof-store { hash: hash } {
+          sender: sender,
+          sequence: next-sequence,
+          ref: ref,
+        })
+        (map-set poe-sender-index {
+          sender: sender,
+          index: count,
+        } { hash: hash }
+        )
+        (map-set poe-next-index { sender: sender } { next: (+ count u1) })
+        (var-set poe-proof-counter next-sequence)
+        (ok true)
+      )
+    )
+  )
+)
